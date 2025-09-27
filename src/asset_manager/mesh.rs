@@ -72,7 +72,8 @@ impl AssetManager {
             return id;
         }
 
-        let (path, selector) = Self::split_key(name);
+        let (path, selector) =
+            Self::split_path(name).expect("get_mesh: key not valid! expected in form path#0");
 
         let primitives: Vec<Primitive> = self.importer.load_mesh(path, selector);
         let id = self.set_mesh(&primitives, name);

@@ -3,7 +3,14 @@ use super::{
     mesh::{Index, Primitive, Vertex},
 };
 use crate::asset_manager::texture::{AddressMode, FilterMode, Sampler, Texture};
-use gltf::{self, Gltf, import, mesh::Mode};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytemuck::Pod;
+use gltf::Semantic;
+use gltf::{self, Gltf, import};
+
+//use std::fs::File;
+//use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 pub struct GltfImporter;
 
@@ -19,113 +26,157 @@ impl GltfImporter {
     //    (path, selector)
     //}
 
-    fn select_mesh<'a>(doc: &'a gltf::Document, sel: Option<&str>, path: &str) -> gltf::Mesh<'a> {
-        if let Some(s) = sel {
-            if let Ok(idx) = s.parse::<usize>() {
-                doc.meshes()
-                    .nth(idx)
-                    .unwrap_or_else(|| panic!("Mesh index {idx} not found in '{path}'"))
-            } else {
-                doc.meshes()
-                    .find(|m| m.name().map(|n| n == s).unwrap_or(false))
-                    .unwrap_or_else(|| panic!("Mesh named '{s}' not found in '{path}'"))
-            }
+    fn read_data<T: Pod>(buffers: &[gltf::buffer::Data], accessor: &gltf::Accessor) -> Vec<T> {
+        let view = accessor.view().expect("Sparse accessors are not supported");
+        let buf = &buffers[view.buffer().index()];
+
+        let stride = view.stride().unwrap_or(std::mem::size_of::<T>());
+        let elem_size = std::mem::size_of::<T>();
+        let count = accessor.count();
+
+        let base_offset = view.offset() + accessor.offset();
+        let bytes = &buf.0;
+
+        if stride == elem_size {
+            let start = base_offset;
+            let end = start + count * elem_size;
+            let chunk = bytes.get(start..end).expect("Accessor slice OOB");
+            bytemuck::cast_slice(chunk).to_vec()
         } else {
-            doc.meshes().next().expect("No meshes in glTF file")
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let offset = base_offset + i * stride;
+                let slice = bytes
+                    .get(offset..offset + elem_size)
+                    .expect("Accessor stride OOB");
+                out.push(*bytemuck::from_bytes::<T>(slice));
+            }
+            out
         }
     }
 
-    fn select_material<'a>(
-        doc: &'a gltf::Document,
-        sel: Option<&str>,
-        path: &str,
-    ) -> gltf::Material<'a> {
-        if let Some(s) = sel {
-            if let Ok(idx) = s.parse::<usize>() {
-                doc.materials()
-                    .nth(idx)
-                    .unwrap_or_else(|| panic!("Material index {idx} not found in '{path}'"))
-            } else {
-                doc.materials()
-                    .find(|m| m.name().map(|n| n == s).unwrap_or(false))
-                    .unwrap_or_else(|| panic!("Material named '{s}' not found in '{path}'"))
-            }
-        } else {
-            doc.materials().next().expect("No materials in glTF file")
-        }
+    fn select_mesh<'a>(doc: &'a gltf::Document, selector: usize) -> gltf::Mesh<'a> {
+        let mut meshes = doc.meshes();
+        meshes
+            .nth(selector)
+            .unwrap_or_else(|| panic!("Mesh index {selector} not found"))
     }
 
-    pub fn load_mesh(&mut self, path: &str, selector: Option<&str>) -> Vec<Primitive> {
-        let (doc, buffers, _images) = gltf::import(path).expect("Failed to load glTF file");
-        let mesh = Self::select_mesh(&doc, selector, path);
+    pub fn load_mesh(&mut self, path_str: &str, selector: usize) -> Vec<Primitive> {
+        let path = Path::new(path_str);
+        let base_path = path.parent().unwrap_or_else(|| Path::new("."));
 
+        let gltf = gltf::Gltf::open(path).expect("Failed to open glTF file");
+        let doc = gltf.document;
+
+        let mut buffers = Vec::new();
+        for buffer in doc.buffers() {
+            match buffer.source() {
+                gltf::buffer::Source::Uri(uri) => {
+                    if let Some(rest) = uri.strip_prefix("data:") {
+                        let b64 = rest
+                            .split(',')
+                            .nth(1)
+                            .expect("Invalid data URI format for buffer");
+                        let data = STANDARD
+                            .decode(b64)
+                            .expect("Failed to decode base64 buffer");
+
+                        buffers.push(gltf::buffer::Data(data));
+                    } else {
+                        let buffer_path = base_path.join(uri);
+                        let data = std::fs::read(&buffer_path)
+                            .unwrap_or_else(|_| panic!("Failed to load buffer file {uri}"));
+                        buffers.push(gltf::buffer::Data(data));
+                    }
+                }
+                gltf::buffer::Source::Bin => {
+                    panic!("Binary .glb not supported in this loader");
+                }
+            }
+        }
+
+        let mesh = Self::select_mesh(&doc, selector);
         let mut out: Vec<Primitive> = Vec::new();
 
         for prim in mesh.primitives() {
-            if prim.mode() != Mode::Triangles {
+            if prim.mode() != gltf::mesh::Mode::Triangles {
                 panic!("Unsupported primitive mode: {:?}", prim.mode());
             }
 
-            let reader = prim.reader(|buffer| Some(&buffers[buffer.index()].0[..]));
+            let pos_accessor = prim
+                .get(&Semantic::Positions)
+                .expect("Primitive missing POSITION attribute");
 
-            let positions: Vec<[f32; 3]> = reader
-                .read_positions()
-                .expect("Primitive missing POSITION attribute")
-                .collect();
+            let positions: Vec<[f32; 3]> = Self::read_data(&buffers, &pos_accessor);
+            let num_verts = positions.len();
 
-            let normals: Vec<[f32; 3]> = reader
-                .read_normals()
-                .map(|it| it.collect())
-                .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; positions.len()]);
+            let normals: Vec<[f32; 3]> = prim
+                .get(&Semantic::Normals)
+                .map(|a| Self::read_data(&buffers, &a))
+                .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; num_verts]);
 
-            let uvs: Vec<[f32; 2]> = reader
-                .read_tex_coords(0)
-                .map(|tc| tc.into_f32().collect())
-                .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
+            let uvs: Vec<[f32; 2]> = prim
+                .get(&Semantic::TexCoords(0))
+                .map(|a| Self::read_data(&buffers, &a))
+                .unwrap_or_else(|| vec![[0.0, 0.0]; num_verts]);
 
-            let tangents: Vec<[f32; 4]> = reader
-                .read_tangents()
-                .map(|it| it.collect())
-                .unwrap_or_else(|| vec![[1.0, 0.0, 0.0, 1.0]; positions.len()]);
+            let tangents: Vec<[f32; 4]> = prim
+                .get(&Semantic::Tangents)
+                .map(|a| Self::read_data(&buffers, &a))
+                .unwrap_or_else(|| vec![[1.0, 0.0, 0.0, 1.0]; num_verts]);
 
-            let indices: Vec<u32> = match reader.read_indices() {
-                Some(gltf::mesh::util::ReadIndices::U8(i)) => i.map(|v| v as u32).collect(),
-                Some(gltf::mesh::util::ReadIndices::U16(i)) => i.map(|v| v as u32).collect(),
-                Some(gltf::mesh::util::ReadIndices::U32(i)) => i.collect(),
-                None => (0u32..positions.len() as u32).collect(),
+            let indices: Vec<u32> = if let Some(accessor) = prim.indices() {
+                match accessor.data_type() {
+                    gltf::accessor::DataType::U8 => Self::read_data::<u8>(&buffers, &accessor)
+                        .into_iter()
+                        .map(|i| i as u32)
+                        .collect(),
+                    gltf::accessor::DataType::U16 => Self::read_data::<u16>(&buffers, &accessor)
+                        .into_iter()
+                        .map(|i| i as u32)
+                        .collect(),
+                    gltf::accessor::DataType::U32 => Self::read_data::<u32>(&buffers, &accessor),
+                    _ => panic!("Invalid index type"),
+                }
+            } else {
+                (0..num_verts as u32).collect()
             };
 
-            let vertices = (0..positions.len())
+            let vertices = (0..num_verts)
                 .map(|i| Vertex {
                     position: positions[i],
                     uv: uvs[i],
                     normal: normals[i],
                     tangent: tangents[i],
                 })
-                .collect::<Vec<_>>();
+                .collect();
 
             let tri_indices = indices
-                .chunks(3)
-                .filter(|tri| tri.len() == 3)
+                .chunks_exact(3)
                 .map(|tri| Index {
                     idx: [tri[0], tri[1], tri[2]],
                 })
-                .collect::<Vec<_>>();
+                .collect();
 
-            let material = prim.material().index();
             out.push(Primitive {
                 vertex: vertices,
                 index: tri_indices,
-                material,
+                material: prim.material().index(),
             });
         }
 
         out
     }
 
-    pub fn load_material(&mut self, path: &str, selector: Option<&str>) -> Material {
-        let (doc, _buffers, _images) = gltf::import(path).expect("Failed to load glTF file");
-        let material = Self::select_material(&doc, selector, path);
+    pub fn load_material(&self, path: &str, selector: usize) -> Material {
+        let gltf = Gltf::open(path).expect("Failed to open glTF file");
+        let doc = gltf.document;
+
+        let material = doc
+            .materials()
+            .nth(selector)
+            .unwrap_or_else(|| panic!("Material index {selector} not found in '{path}'"));
 
         let pbr = material.pbr_metallic_roughness();
 
@@ -182,7 +233,7 @@ impl GltfImporter {
         };
 
         Texture {
-            pixels, // This is now a Vec<u8>
+            pixels,
             width,
             height,
             sampler: sampler_index,

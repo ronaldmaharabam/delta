@@ -70,7 +70,9 @@ impl Game for MoonGame {
     }
     fn update(&mut self, _world: &mut hecs::World, renderer: &mut ForwardRenderer) {
         if let Some(id) = self.mesh_id {
-            let mesh_id = renderer.asset.get_mesh("");
+            let mesh_id = renderer
+                .asset
+                .get_mesh("/home/aron/project/engine/temp/2.0/Fox/glTF/Fox.gltf#0");
             let action = &[
                 //RenderCommand { mesh_id: id },
                 RenderCommand { mesh_id: mesh_id },

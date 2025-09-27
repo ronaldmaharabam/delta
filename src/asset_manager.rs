@@ -139,19 +139,21 @@ impl AssetManager {
             depth_tex_default,
         }
     }
-    fn split_key<'a>(key: &'a str) -> (&'a str, Option<&'a str>) {
-        let mut it = key.splitn(2, '#');
-        let path = it.next().unwrap_or(key);
-        let selector = it.next();
-        (path, selector)
-    }
-    fn split_path<'a>(key: &'a str) -> Result<(&'a str, usize), ()> {
+
+    //fn split_key<'a>(key: &'a str) -> (&'a str, Option<&'a str>) {
+    //    let mut it = key.splitn(2, '#');
+    //    let path = it.next().unwrap_or(key);
+    //    let selector = it.next();
+    //    (path, selector)
+    //}
+
+    fn split_path<'a>(key: &'a str) -> Result<(&'a str, usize), &'a str> {
         let mut it = key.splitn(2, '#');
         let path = it.next().unwrap();
 
-        let selector_str = it.next().ok_or(())?;
+        let selector_str = it.next().ok_or(key)?;
 
-        let selector = selector_str.parse::<usize>().map_err(|_| ())?;
+        let selector = selector_str.parse::<usize>().map_err(|_| key)?;
 
         Ok((path, selector))
     }

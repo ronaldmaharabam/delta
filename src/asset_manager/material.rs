@@ -77,7 +77,8 @@ impl AssetManager {
             return id;
         }
 
-        let (path, selector) = Self::split_key(name);
+        let (path, selector) =
+            Self::split_path(name).expect("get_material: key not valid! expected in form path#0");
 
         let material = self.importer.load_material(path, selector);
 

@@ -3,100 +3,44 @@ use super::{
     mesh::{Index, Primitive, Vertex},
 };
 use crate::asset_manager::texture::{AddressMode, FilterMode, Sampler, Texture};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use bytemuck::Pod;
-use gltf::Semantic;
-use gltf::{self, Gltf, import};
+use gltf::Document;
+use gltf::buffer::Data as BufferData;
+use gltf::image::Data as ImageData;
+use gltf::{self, import};
+use std::path::PathBuf;
 
-//use std::fs::File;
-//use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-pub struct GltfImporter;
+pub struct GltfData {
+    pub doc: Document,
+    pub buffers: Vec<BufferData>,
+    pub images: Vec<ImageData>,
+}
 
+#[derive(Default)]
+pub struct GltfImporter {
+    pub data: Option<GltfData>,
+    pub path: PathBuf,
+}
 impl GltfImporter {
     pub fn new() -> Self {
-        Self
-    }
-
-    //fn split_key<'a>(key: &'a str) -> (&'a str, Option<&'a str>) {
-    //    let mut it = key.splitn(2, '#');
-    //    let path = it.next().unwrap_or(key);
-    //    let selector = it.next();
-    //    (path, selector)
-    //}
-
-    fn read_data<T: Pod>(buffers: &[gltf::buffer::Data], accessor: &gltf::Accessor) -> Vec<T> {
-        let view = accessor.view().expect("Sparse accessors are not supported");
-        let buf = &buffers[view.buffer().index()];
-
-        let stride = view.stride().unwrap_or(std::mem::size_of::<T>());
-        let elem_size = std::mem::size_of::<T>();
-        let count = accessor.count();
-
-        let base_offset = view.offset() + accessor.offset();
-        let bytes = &buf.0;
-
-        if stride == elem_size {
-            let start = base_offset;
-            let end = start + count * elem_size;
-            let chunk = bytes.get(start..end).expect("Accessor slice OOB");
-            bytemuck::cast_slice(chunk).to_vec()
-        } else {
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                let offset = base_offset + i * stride;
-                let slice = bytes
-                    .get(offset..offset + elem_size)
-                    .expect("Accessor stride OOB");
-                out.push(*bytemuck::from_bytes::<T>(slice));
-            }
-            out
-        }
-    }
-
-    fn select_mesh<'a>(doc: &'a gltf::Document, selector: usize) -> gltf::Mesh<'a> {
-        let mut meshes = doc.meshes();
-        meshes
-            .nth(selector)
-            .unwrap_or_else(|| panic!("Mesh index {selector} not found"))
+        Self::default()
     }
 
     pub fn load_mesh(&mut self, path_str: &str, selector: usize) -> Vec<Primitive> {
-        let path = Path::new(path_str);
-        let base_path = path.parent().unwrap_or_else(|| Path::new("."));
+        self.ensure_file_loaded(path_str);
 
-        let gltf = gltf::Gltf::open(path).expect("Failed to open glTF file");
-        let doc = gltf.document;
+        let data = self
+            .data
+            .as_ref()
+            .expect("Data should be loaded by this point");
 
-        let mut buffers = Vec::new();
-        for buffer in doc.buffers() {
-            match buffer.source() {
-                gltf::buffer::Source::Uri(uri) => {
-                    if let Some(rest) = uri.strip_prefix("data:") {
-                        let b64 = rest
-                            .split(',')
-                            .nth(1)
-                            .expect("Invalid data URI format for buffer");
-                        let data = STANDARD
-                            .decode(b64)
-                            .expect("Failed to decode base64 buffer");
+        let mesh = data
+            .doc
+            .meshes()
+            .nth(selector)
+            .unwrap_or_else(|| panic!("Mesh index {} not found", selector));
 
-                        buffers.push(gltf::buffer::Data(data));
-                    } else {
-                        let buffer_path = base_path.join(uri);
-                        let data = std::fs::read(&buffer_path)
-                            .unwrap_or_else(|_| panic!("Failed to load buffer file {uri}"));
-                        buffers.push(gltf::buffer::Data(data));
-                    }
-                }
-                gltf::buffer::Source::Bin => {
-                    panic!("Binary .glb not supported in this loader");
-                }
-            }
-        }
-
-        let mesh = Self::select_mesh(&doc, selector);
         let mut out: Vec<Primitive> = Vec::new();
 
         for prim in mesh.primitives() {
@@ -104,44 +48,33 @@ impl GltfImporter {
                 panic!("Unsupported primitive mode: {:?}", prim.mode());
             }
 
-            let pos_accessor = prim
-                .get(&Semantic::Positions)
-                .expect("Primitive missing POSITION attribute");
+            let reader = prim.reader(|buffer| Some(&data.buffers[buffer.index()].0));
 
-            let positions: Vec<[f32; 3]> = Self::read_data(&buffers, &pos_accessor);
+            let positions: Vec<[f32; 3]> = reader
+                .read_positions()
+                .expect("Primitive missing POSITION attribute")
+                .collect();
             let num_verts = positions.len();
 
-            let normals: Vec<[f32; 3]> = prim
-                .get(&Semantic::Normals)
-                .map(|a| Self::read_data(&buffers, &a))
+            let normals: Vec<[f32; 3]> = reader
+                .read_normals()
+                .map(|it| it.collect())
                 .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; num_verts]);
 
-            let uvs: Vec<[f32; 2]> = prim
-                .get(&Semantic::TexCoords(0))
-                .map(|a| Self::read_data(&buffers, &a))
+            let uvs: Vec<[f32; 2]> = reader
+                .read_tex_coords(0)
+                .map(|tc| tc.into_f32().collect())
                 .unwrap_or_else(|| vec![[0.0, 0.0]; num_verts]);
 
-            let tangents: Vec<[f32; 4]> = prim
-                .get(&Semantic::Tangents)
-                .map(|a| Self::read_data(&buffers, &a))
+            let tangents: Vec<[f32; 4]> = reader
+                .read_tangents()
+                .map(|it| it.collect())
                 .unwrap_or_else(|| vec![[1.0, 0.0, 0.0, 1.0]; num_verts]);
 
-            let indices: Vec<u32> = if let Some(accessor) = prim.indices() {
-                match accessor.data_type() {
-                    gltf::accessor::DataType::U8 => Self::read_data::<u8>(&buffers, &accessor)
-                        .into_iter()
-                        .map(|i| i as u32)
-                        .collect(),
-                    gltf::accessor::DataType::U16 => Self::read_data::<u16>(&buffers, &accessor)
-                        .into_iter()
-                        .map(|i| i as u32)
-                        .collect(),
-                    gltf::accessor::DataType::U32 => Self::read_data::<u32>(&buffers, &accessor),
-                    _ => panic!("Invalid index type"),
-                }
-            } else {
-                (0..num_verts as u32).collect()
-            };
+            let indices: Vec<u32> = reader.read_indices().map_or_else(
+                || (0..num_verts as u32).collect(),
+                |indices| indices.into_u32().collect(),
+            );
 
             let vertices = (0..num_verts)
                 .map(|i| Vertex {
@@ -169,14 +102,18 @@ impl GltfImporter {
         out
     }
 
-    pub fn load_material(&self, path: &str, selector: usize) -> Material {
-        let gltf = Gltf::open(path).expect("Failed to open glTF file");
-        let doc = gltf.document;
+    pub fn load_material(&mut self, path_str: &str, selector: usize) -> Material {
+        self.ensure_file_loaded(path_str);
 
-        let material = doc
+        let data = self
+            .data
+            .as_ref()
+            .expect("Data should be loaded by this point");
+        let material = data
+            .doc
             .materials()
             .nth(selector)
-            .unwrap_or_else(|| panic!("Material index {selector} not found in '{path}'"));
+            .unwrap_or_else(|| panic!("Material index {selector} not found in '{path_str}'"));
 
         let pbr = material.pbr_metallic_roughness();
 
@@ -198,35 +135,45 @@ impl GltfImporter {
         }
     }
 
-    pub fn load_texture(&mut self, path: &str, selector: usize) -> Texture {
-        let (doc, buffers, _images) = import(path).expect("Failed to import glTF");
-        let tex = doc.textures().nth(selector).expect("Invalid texture index");
+    pub fn load_texture(&mut self, path_str: &str, selector: usize) -> Texture {
+        self.ensure_file_loaded(path_str);
+
+        let data = self
+            .data
+            .as_ref()
+            .expect("Data should be loaded by this point");
+
+        let tex = data
+            .doc
+            .textures()
+            .nth(selector)
+            .unwrap_or_else(|| panic!("Texture index {selector} not found in '{path_str}'"));
+
         let img = tex.source().source();
         let sampler_index = tex.sampler().index();
 
         let (pixels, width, height) = match img {
             gltf::image::Source::View { view, mime_type: _ } => {
-                let buffer = &buffers[view.buffer().index()];
+                let buffer = &data.buffers[view.buffer().index()];
                 let start = view.offset();
                 let end = start + view.length();
-                let data = &buffer[start..end];
+                let image_bytes = &buffer.0[start..end];
+
                 let dyn_img =
-                    image::load_from_memory(data).expect("Failed to decode embedded image");
+                    image::load_from_memory(image_bytes).expect("Failed to decode embedded image");
                 let rgba = dyn_img.to_rgba8();
                 let (w, h) = rgba.dimensions();
-                // Get the raw Vec<u8> directly
                 let pixels = rgba.into_raw();
                 (pixels, w, h)
             }
             gltf::image::Source::Uri { uri, mime_type: _ } => {
-                let parent = std::path::Path::new(path)
-                    .parent()
-                    .unwrap_or(std::path::Path::new("."));
+                let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
                 let img_path = parent.join(uri);
-                let dyn_img = image::open(img_path).expect("Failed to open external image");
+
+                let dyn_img = image::open(&img_path)
+                    .unwrap_or_else(|_| panic!("Failed to open external image at {:?}", img_path));
                 let rgba = dyn_img.to_rgba8();
                 let (w, h) = rgba.dimensions();
-                // Get the raw Vec<u8> directly
                 let pixels = rgba.into_raw();
                 (pixels, w, h)
             }
@@ -239,12 +186,20 @@ impl GltfImporter {
             sampler: sampler_index,
         }
     }
-    pub fn load_sampler(&mut self, path: &str, selector: usize) -> Sampler {
-        let gltf = Gltf::open(path).expect("Failed to open glTF file");
-        let s = gltf
+
+    pub fn load_sampler(&mut self, path_str: &str, selector: usize) -> Sampler {
+        self.ensure_file_loaded(path_str);
+
+        let data = self
+            .data
+            .as_ref()
+            .expect("Data should be loaded by this point");
+
+        let s = data
+            .doc
             .samplers()
             .nth(selector)
-            .expect("Sampler index out of range");
+            .unwrap_or_else(|| panic!("Sampler index {selector} not found in '{path_str}'"));
 
         let wrap = |mode: gltf::texture::WrappingMode| match mode {
             gltf::texture::WrappingMode::ClampToEdge => AddressMode::ClampToEdge,
@@ -275,15 +230,30 @@ impl GltfImporter {
             None => (FilterMode::Linear, FilterMode::Nearest),
         };
 
-        let sampler = Sampler {
+        Sampler {
             address_mode_u: wrap(s.wrap_s()),
             address_mode_v: wrap(s.wrap_t()),
             address_mode_w: AddressMode::ClampToEdge,
             mag_filter: mag,
             min_filter: min,
             mipmap_filter: mipmap,
-        };
+        }
+    }
 
-        sampler
+    fn ensure_file_loaded(&mut self, path_str: &str) {
+        if self.path.as_path() != Path::new(path_str) || self.data.is_none() {
+            let path = Path::new(path_str);
+            let (doc, buffers, images) = import(path)
+                .unwrap_or_else(|e| panic!("Failed to import glTF from '{}': {}", path_str, e));
+
+            let static_doc = unsafe { std::mem::transmute(doc) };
+
+            self.data = Some(GltfData {
+                doc: static_doc,
+                buffers,
+                images,
+            });
+            self.path = path.to_path_buf();
+        }
     }
 }

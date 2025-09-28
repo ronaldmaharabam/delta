@@ -1,5 +1,6 @@
 use anyhow::Result;
 use glam::{Mat4, Vec3};
+use std::mem;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use wgpu::StoreOp;
@@ -10,6 +11,7 @@ use gpu::GpuContext;
 
 use crate::asset_manager::AssetManager;
 use crate::asset_manager::MeshId;
+use crate::asset_manager::light::ShadowMatrix;
 use crate::asset_manager::light::{Light, LightParams, LightUniform, MAX_LIGHTS};
 use crate::asset_manager::material::MAX_MAT;
 use crate::asset_manager::material::MatId;
@@ -18,6 +20,22 @@ use crate::asset_manager::mesh::{Mesh, Vertex};
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 pub mod gpu;
+
+pub struct IndexBufferLayout;
+
+impl IndexBufferLayout {
+    pub fn buffer_layout<'a>() -> wgpu::VertexBufferLayout<'a> {
+        wgpu::VertexBufferLayout {
+            array_stride: mem::size_of::<u32>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Uint32,
+            }],
+        }
+    }
+}
 
 //pub struct RenderResource(wgpu::Buffer, wgpu::BindGroupLayout, wgpu::BindGroupLayout);
 
@@ -83,28 +101,37 @@ pub struct Command {
 pub struct ForwardRenderer {
     pub context: gpu::GpuContext,
     pub asset: AssetManager,
+
+    // Forward pass
     pub pipeline: wgpu::RenderPipeline,
     pub camera_buffer: wgpu::Buffer,
-
     pub camera: Camera,
-
     pub light_ssbo: wgpu::Buffer,
     pub light_params: wgpu::Buffer,
-
     pub scene_bgl: wgpu::BindGroupLayout,
     pub scene_bg: wgpu::BindGroup,
-
     pub depth_tex: wgpu::Texture,
     pub depth_view: wgpu::TextureView,
 
+    // Materials
     pub mat_bg: wgpu::BindGroup,
     pub mat_bgl: wgpu::BindGroupLayout,
-
     pub mat_id_buffer: wgpu::Buffer,
     pub mat_id_bgl: wgpu::BindGroupLayout,
     pub mat_id_bg: wgpu::BindGroup,
-
     pub tex_bgl: wgpu::BindGroupLayout,
+
+    // --- New: Shadow pass ---
+    pub shadow_texture: wgpu::Texture,  // The array texture
+    pub shadow_view: wgpu::TextureView, // Array view for sampling
+    pub shadow_sampler: wgpu::Sampler,  // Comparison sampler
+    pub shadow_layer_views: Vec<wgpu::TextureView>, // Per-light slice views for rendering
+    pub shadow_pipeline: wgpu::RenderPipeline, // Depth-only pipeline
+    pub shadow_buffer: wgpu::Buffer,
+    pub shadow_bgl: wgpu::BindGroupLayout,
+    pub shadow_bg: wgpu::BindGroup,
+
+    pub index_buffer: wgpu::Buffer,
 }
 
 impl ForwardRenderer {
@@ -112,8 +139,6 @@ impl ForwardRenderer {
         let ctx = GpuContext::new(window).await?;
 
         let asset = AssetManager::new(ctx.device.clone(), ctx.queue.clone());
-
-        // asset
 
         let mat_bgl = ctx
             .device
@@ -140,12 +165,11 @@ impl ForwardRenderer {
             }],
         });
 
-        //let (camera_buffer, camera_bgl, camera_bg) = Self::create_camera(&ctx.device);
-        //let (light_ssbo, light_params, light_bgl, light_bg) =
-        //    Self::create_light(&ctx.device, MAX_LIGHTS);
+        let (shadow_texture, shadow_view, shadow_sampler, shadow_layer_views) =
+            Self::create_shadow_resources(&ctx.device, MAX_LIGHTS as u32, 4096);
 
         let (camera_buffer, light_ssbo, light_params, scene_bgl, scene_bg) =
-            Self::create_scene_bindings(&ctx.device, MAX_LIGHTS);
+            Self::create_scene_bindings(&ctx.device, MAX_LIGHTS, &shadow_view, &shadow_sampler);
 
         let (mat_id_buffer, mat_id_bgl, mat_id_bg) =
             Self::create_material_id(&ctx.device, &ctx.queue, MAX_MAT);
@@ -168,61 +192,30 @@ impl ForwardRenderer {
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let pipeline = {
-            let shader = ctx
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("Forward Shader"),
-                    source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
-                        "../shaders/forward.wgsl"
-                    ))),
-                });
+        //let vertex_layout = Vertex::buffer_layout();
 
-            let vertex_layout = Vertex::buffer_layout();
+        let bind_group_layouts = &[&scene_bgl, &tex_bgl, &mat_bgl];
 
-            let pipeline_layout =
-                ctx.device
-                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("Forward Pipeline Layout"),
-                        bind_group_layouts: &[&scene_bgl, &tex_bgl, &mat_bgl, &mat_id_bgl],
-                        push_constant_ranges: &[],
-                    });
+        let pipeline = Self::create_forward_pipeline(
+            &ctx.device,
+            ctx.config.format,
+            bind_group_layouts,
+            DEPTH_FORMAT,
+        );
 
-            ctx.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("Forward Pipeline"),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs_main"),
-                        buffers: &[vertex_layout],
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs_main"),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: ctx.config.format,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    }),
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH_FORMAT,
-                        depth_write_enabled: true,
-                        depth_compare: wgpu::CompareFunction::Less,
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                    cache: None,
-                })
-        };
+        let (shadow_pipeline, shadow_bgl, shadow_buffer, shadow_bg) =
+            Self::create_shadow_pipeline(&ctx.device, MAX_LIGHTS);
+        let vertex_indices: Vec<u32> = (0..MAX_LIGHTS as _).collect();
+        let index_buffer = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Index Vertex Buffer"),
+                contents: bytemuck::cast_slice(&vertex_indices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
 
         Ok(Self {
+            index_buffer,
             context: ctx,
             asset,
             pipeline,
@@ -248,8 +241,72 @@ impl ForwardRenderer {
             mat_id_bgl,
             mat_id_bg,
             tex_bgl,
+
+            // shadow map
+            shadow_texture,
+            shadow_view,
+            shadow_sampler,
+            shadow_layer_views,
+            shadow_pipeline,
+            shadow_buffer,
+            shadow_bgl,
+            shadow_bg,
         })
     }
+
+    pub fn create_forward_pipeline(
+        device: &wgpu::Device,
+        surface_format: wgpu::TextureFormat,
+        bind_group_layouts: &[&wgpu::BindGroupLayout],
+        depth_format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        // Load the shader module
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Forward Shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
+                "../shaders/forward.wgsl"
+            ))),
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Forward Pipeline Layout"),
+            bind_group_layouts,
+            push_constant_ranges: &[],
+        });
+
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Forward Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Vertex::buffer_layout(), IndexBufferLayout::buffer_layout()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        })
+    }
+
     pub fn render(&mut self, lights: &[Light], cam: &Camera, action: &[RenderCommand]) {
         self.camera = cam.clone();
         self.update_camera_buffer();
@@ -318,6 +375,51 @@ impl ForwardRenderer {
             label: Some("Forward Encoder"),
         });
 
+        //{
+        //    let count = lights.len().min(MAX_LIGHTS);
+        //    for i in 0..count {
+        //        let stride: u64 = mem::size_of::<u32>() as u64;
+        //
+        //        let current_offset = i as u64 * stride;
+        //        let next_offset = (i as u64 + 1) * stride;
+        //
+        //        let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        //            label: Some("Shadow Pass"),
+        //            color_attachments: &[],
+        //            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+        //                view: &self.shadow_layer_views[i],
+        //                depth_ops: Some(wgpu::Operations {
+        //                    load: wgpu::LoadOp::Clear(1.0),
+        //                    store: StoreOp::Store,
+        //                }),
+        //                stencil_ops: None,
+        //            }),
+        //            timestamp_writes: None,
+        //            occlusion_query_set: None,
+        //        });
+        //
+        //        for cmd in action {
+        //            let mesh: &Mesh = self.asset.mesh(cmd.mesh_id).expect("mesh not found");
+        //            shadow_pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
+        //
+        //            shadow_pass
+        //                .set_vertex_buffer(1, self.index_buffer.slice(current_offset..next_offset));
+        //
+        //            if let (Some(index_buf), Some(index_fmt)) =
+        //                (mesh.index_buf.as_ref(), mesh.index_format)
+        //            {
+        //                shadow_pass.set_index_buffer(index_buf.slice(..), index_fmt);
+        //
+        //                for p in &mesh.primitives {
+        //                    let first = p.first_index;
+        //                    let count = p.index_count;
+        //                    shadow_pass.draw_indexed(first..first + count, p.base_vertex, 0..1);
+        //                }
+        //            }
+        //        }
+        //    }
+        //}
+
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Forward Pass"),
@@ -344,7 +446,6 @@ impl ForwardRenderer {
 
             rpass.set_pipeline(&self.pipeline);
             rpass.set_bind_group(0, &self.scene_bg, &[]);
-            //rpass.set_bind_group(1, &self.light_bg, &[]);
             rpass.set_bind_group(2, &self.mat_bg, &[]);
 
             for cmd in action {
@@ -358,10 +459,16 @@ impl ForwardRenderer {
                     rpass.set_index_buffer(index_buf.slice(..), index_fmt);
 
                     for p in &mesh.primitives {
-                        //let mat_id: u32 = p.material.0 as u32;
-                        let offset = (p.material.0 * std::mem::size_of::<MatId>()) as u32;
+                        let offset = p.material.0 as u64;
+                        let stride: u64 = mem::size_of::<u32>() as u64;
 
-                        rpass.set_bind_group(3, &self.mat_id_bg, &[offset]);
+                        let current_offset = offset as u64 * stride;
+                        let next_offset = (offset as u64 + 1) * stride;
+
+                        rpass.set_vertex_buffer(
+                            1,
+                            self.index_buffer.slice(current_offset..next_offset),
+                        );
 
                         let tex_bg = self.create_texture_group_bind_group(device, p.material.0);
                         rpass.set_bind_group(1, &tex_bg, &[]);
@@ -425,6 +532,8 @@ impl ForwardRenderer {
     pub fn create_scene_bindings(
         device: &wgpu::Device,
         max_lights: usize,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
     ) -> (
         wgpu::Buffer, // Camera UBO
         wgpu::Buffer, // Lights SSBO
@@ -501,6 +610,24 @@ impl ForwardRenderer {
                         },
                         count: None,
                     },
+                    // Shadow map array
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    // Shadow sampler
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                        count: None,
+                    },
                 ],
             });
 
@@ -520,10 +647,160 @@ impl ForwardRenderer {
                     binding: 2,
                     resource: params_ubo.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
             ],
         });
 
         (camera_buffer, lights_ssbo, params_ubo, scene_bgl, scene_bg)
+    }
+
+    pub fn create_shadow_resources(
+        device: &wgpu::Device,
+        max_lights: u32,
+        size: u32,
+    ) -> (
+        wgpu::Texture,
+        wgpu::TextureView,
+        wgpu::Sampler,
+        Vec<wgpu::TextureView>,
+    ) {
+        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Shadow Map Array"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: max_lights,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[wgpu::TextureFormat::Depth32Float],
+        });
+
+        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("Shadow Map Array View"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Shadow Sampler"),
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
+        let shadow_layer_views = (0..max_lights)
+            .map(|i| {
+                shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some(&format!("Shadow Layer View {}", i)),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: i,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+
+        (
+            shadow_texture,
+            shadow_view,
+            shadow_sampler,
+            shadow_layer_views,
+        )
+    }
+
+    pub fn create_shadow_pipeline(
+        device: &wgpu::Device,
+        max_lights: usize,
+    ) -> (
+        wgpu::RenderPipeline,
+        wgpu::BindGroupLayout,
+        wgpu::Buffer,
+        wgpu::BindGroup,
+    ) {
+        let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Shadow Bind Group Layout (Storage)"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(mem::size_of::<ShadowMatrix>() as _),
+                },
+                count: None,
+            }],
+        });
+
+        let shadow_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Shadow (Light Matrix) Storage Buffer"),
+            size: (mem::size_of::<ShadowMatrix>() * max_lights) as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Shadow Bind Group (Storage)"),
+            layout: &shadow_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_buffer.as_entire_binding(),
+            }],
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Shadow Shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
+                "../shaders/shadow.wgsl"
+            ))),
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Shadow Pipeline Layout"),
+            bind_group_layouts: &[&shadow_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Shadow Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Vertex::buffer_layout(), IndexBufferLayout::buffer_layout()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Front),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        (shadow_pipeline, shadow_bgl, shadow_buffer, shadow_bg)
     }
 
     pub fn create_light(

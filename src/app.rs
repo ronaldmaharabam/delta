@@ -6,6 +6,11 @@ use winit::{
     window::Window,
 };
 
+#[cfg(target_arch = "wasm32")]
+use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+use std::rc::Rc;
+
 use crate::{game::Game, render::ForwardRenderer};
 
 pub struct App<G: Game> {
@@ -13,6 +18,8 @@ pub struct App<G: Game> {
     pub world: World,
     pub renderer: Option<ForwardRenderer>,
     pub game: G,
+    #[cfg(target_arch = "wasm32")]
+    pub renderer_slot: Option<Rc<RefCell<Option<ForwardRenderer>>>>,
 }
 impl<G: Game> ApplicationHandler for App<G> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -50,25 +57,31 @@ impl<G: Game> ApplicationHandler for App<G> {
                 self.renderer = Some(renderer);
                 self.game
                     .update(&mut self.world, self.renderer.as_mut().unwrap());
+                if let Some(renderer) = self.renderer.as_mut() {
+                    self.game.setup(&mut self.world, renderer);
+                }
             }
 
             #[cfg(target_arch = "wasm32")]
             {
+                use std::cell::RefCell;
+                use std::rc::Rc;
                 use wasm_bindgen_futures::spawn_local;
+
+                let slot: Rc<RefCell<Option<ForwardRenderer>>> = Rc::new(RefCell::new(None));
+                self.renderer_slot = Some(slot.clone());
+
                 let window_clone = window.clone();
-                let renderer_slot = &mut self.renderer;
 
                 spawn_local(async move {
                     let renderer = ForwardRenderer::new(&window_clone)
                         .await
-                        .expect("Failed to create renderer");
-                    *renderer_slot = Some(renderer);
+                        .expect("Failed to create renderer (wasm)");
+                    *slot.borrow_mut() = Some(renderer);
                 });
             }
+
             self.window = Some(window);
-            if let Some(renderer) = self.renderer.as_mut() {
-                self.game.setup(&mut self.world, renderer);
-            }
         }
     }
 
@@ -90,31 +103,9 @@ impl<G: Game> ApplicationHandler for App<G> {
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
                     self.game.update(&mut self.world, renderer);
-                    //let asset = &mut renderer.asset;
-                    //let mesh_id = asset.get_mesh("meshes/cube.glb#0");
-                    //
-                    //let spotlight = Light {
-                    //    kind: LightKind::Spot,
-                    //    position: [0.0, 3.0, 0.0],
-                    //    direction: [0.0, -1.0, 0.0],
-                    //    color: [0.8, 0.8, 1.0],
-                    //    range: 20.0,
-                    //    inner_angle: 0.4,
-                    //    outer_angle: 0.7,
-                    //    ..Default::default()
-                    //};
-                    //
-                    //let cam = Camera {
-                    //    eye: glam::Vec3::new(0.0, 1.5, 5.0),
-                    //    target: glam::Vec3::new(0.0, 0.0, 0.0),
-                    //    up: glam::Vec3::new(0.0, 1.0, 0.0),
-                    //    fov_y_radians: 60.0_f32.to_radians(),
-                    //    z_near: 0.1,
-                    //    z_far: 1000.0,
-                    //    aspect: 16.0 / 9.0,
-                    //};
-                    //
-                    //renderer.render(&[spotlight], &cam, &[RenderCommand { mesh_id }]);
+                } else {
+                    #[cfg(target_arch = "wasm32")]
+                    self.check_wasm_renderer_ready();
                 }
             }
             WindowEvent::Resized(size) => {
@@ -133,4 +124,28 @@ impl<G: Game> ApplicationHandler for App<G> {
     }
 
     fn new_events(&mut self, _: &ActiveEventLoop, _: winit::event::StartCause) {}
+}
+
+#[cfg(target_arch = "wasm32")]
+impl<G: Game> App<G> {
+    pub fn check_wasm_renderer_ready(&mut self) {
+        let mut renderer_is_ready = false;
+        if let Some(slot_rc) = self.renderer_slot.as_ref() {
+            if slot_rc.borrow().is_some() {
+                renderer_is_ready = true;
+            }
+        }
+
+        if renderer_is_ready {
+            if let Some(slot_rc) = self.renderer_slot.take() {
+                if let Some(renderer) = slot_rc.borrow_mut().take() {
+                    self.renderer = Some(renderer);
+
+                    if let Some(r) = self.renderer.as_mut() {
+                        self.game.setup(&mut self.world, r);
+                    }
+                }
+            }
+        }
+    }
 }

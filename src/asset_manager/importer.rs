@@ -246,10 +246,8 @@ impl GltfImporter {
             let (doc, buffers, images) = import(path)
                 .unwrap_or_else(|e| panic!("Failed to import glTF from '{}': {}", path_str, e));
 
-            let static_doc = unsafe { std::mem::transmute(doc) };
-
             self.data = Some(GltfData {
-                doc: static_doc,
+                doc,
                 buffers,
                 images,
             });

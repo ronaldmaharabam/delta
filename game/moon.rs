@@ -1,6 +1,6 @@
 use core::f32;
-
 use engine::{
+    app::App,
     asset_manager::{
         MeshId,
         light::{Light, LightKind},
@@ -10,41 +10,36 @@ use engine::{
     render::{Camera, ForwardRenderer, RenderCommand},
 };
 use glam::{Vec2, Vec3};
+use winit::event_loop::{ControlFlow, EventLoop};
+
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen(start)]
-pub async fn wasm_main() {
-    use engine::core::run;
-
-    console_error_panic_hook::set_once();
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn main() {
-    use engine::app::App;
-    use winit::event_loop::{ControlFlow, EventLoop};
+pub fn run() {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        env_logger::init();
-    }
+    env_logger::init();
+
+    #[cfg(target_arch = "wasm32")]
+    use winit::platform::web::EventLoopExtWebSys;
+
     #[cfg(target_arch = "wasm32")]
     {
-        console_log::init_with_level(log::Level::Info).unwrap_throw();
+        console_error_panic_hook::set_once();
+        console_log::init_with_level(log::Level::Info).expect("Couldn't initialize logger");
     }
 
     let world = hecs::World::new();
-
     let game = MoonGame::new();
 
-    println!("here");
-
+    #[allow(unused_mut)]
     let mut app = App {
         world,
         renderer: None,
         window: None,
         game,
+
+        #[cfg(target_arch = "wasm32")]
+        renderer_slot: None,
     };
 
     let event_loop = EventLoop::new().unwrap();
@@ -55,6 +50,19 @@ fn main() {
 
     #[cfg(target_arch = "wasm32")]
     event_loop.spawn_app(app);
+}
+
+// Native entry point
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
+    run();
+}
+
+// Web entry point
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(start)]
+pub fn wasm_main() {
+    run();
 }
 
 struct MoonGame {
@@ -70,9 +78,7 @@ impl Game for MoonGame {
     }
     fn update(&mut self, _world: &mut hecs::World, renderer: &mut ForwardRenderer) {
         if let Some(id) = self.mesh_id {
-            let mesh_id = renderer
-                .asset
-                .get_mesh("/home/aron/project/engine/temp/2.0/Fox/glTF/Fox.gltf#0");
+            let mesh_id = renderer.asset.get_mesh("temp/2.0/Fox/glTF/Fox.gltf#0");
             let action = &[
                 //RenderCommand { mesh_id: id },
                 RenderCommand { mesh_id: mesh_id },
@@ -150,7 +156,7 @@ impl MoonGame {
         let sun = Light {
             kind: LightKind::Directional,
             position: [0.0, 0.0, 0.0],
-            direction: [0.0, -1.0, 0.1], // flip so it hits normals
+            direction: [0.0, -1.0, 0.1],
             color: [1.0, 1.0, 1.0],
             range: f32::INFINITY,
             inner_angle: 0.0,
@@ -158,7 +164,7 @@ impl MoonGame {
         };
 
         let cam = Camera {
-            eye: Vec3::new(0.0, 50.0, 50.0), // flip Z if needed
+            eye: Vec3::new(0.0, 100.0, 100.0),
             target: Vec3::new(0.0, 0.0, 0.0),
             up: Vec3::Y,
             fov_y_radians: std::f32::consts::FRAC_PI_4,
@@ -236,3 +242,4 @@ impl MoonGame {
         }
     }
 }
+

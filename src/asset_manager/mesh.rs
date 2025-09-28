@@ -1,3 +1,5 @@
+use std::mem;
+
 use super::{AssetManager, MeshId, material::MaterialId};
 
 use bytemuck::{Pod, Zeroable};
@@ -62,8 +64,24 @@ pub struct Mesh {
     pub index_count: u32,
 }
 
-pub struct ObjectUniform {
+pub struct InstanceMatrix {
     pub model: [[f32; 4]; 4],
+}
+impl InstanceMatrix {
+    pub const ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+        5 => Float32x4,
+        6 => Float32x4,
+        7 => Float32x4,
+        8 => Float32x4,
+    ];
+
+    pub fn buffer_layout<'a>() -> wgpu::VertexBufferLayout<'a> {
+        wgpu::VertexBufferLayout {
+            array_stride: mem::size_of::<InstanceMatrix>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &Self::ATTRS,
+        }
+    }
 }
 
 impl AssetManager {

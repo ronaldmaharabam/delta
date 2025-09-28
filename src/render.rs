@@ -116,9 +116,6 @@ pub struct ForwardRenderer {
     // Materials
     pub mat_bg: wgpu::BindGroup,
     pub mat_bgl: wgpu::BindGroupLayout,
-    pub mat_id_buffer: wgpu::Buffer,
-    pub mat_id_bgl: wgpu::BindGroupLayout,
-    pub mat_id_bg: wgpu::BindGroup,
     pub tex_bgl: wgpu::BindGroupLayout,
 
     // --- New: Shadow pass ---
@@ -170,9 +167,6 @@ impl ForwardRenderer {
 
         let (camera_buffer, light_ssbo, light_params, scene_bgl, scene_bg) =
             Self::create_scene_bindings(&ctx.device, MAX_LIGHTS, &shadow_view, &shadow_sampler);
-
-        let (mat_id_buffer, mat_id_bgl, mat_id_bg) =
-            Self::create_material_id(&ctx.device, &ctx.queue, MAX_MAT);
 
         let tex_bgl = Self::create_tex(&ctx.device);
 
@@ -237,9 +231,7 @@ impl ForwardRenderer {
             depth_view,
             mat_bg,
             mat_bgl,
-            mat_id_buffer,
-            mat_id_bgl,
-            mat_id_bg,
+
             tex_bgl,
 
             // shadow map
@@ -916,59 +908,7 @@ impl ForwardRenderer {
         });
         (camera_buffer, camera_bgl, camera_bg)
     }
-    pub fn create_material_id(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        max_ids: usize,
-    ) -> (wgpu::Buffer, wgpu::BindGroupLayout, wgpu::BindGroup) {
-        // Fill [0, 1, 2, …, max_ids-1]
-        let mat_ids: Vec<MatId> = (0..max_ids as u32)
-            .map(|i| MatId {
-                id: i,
-                _pad: [0; 63],
-            })
-            .collect();
 
-        let size = (mat_ids.len() * std::mem::size_of::<MatId>()) as wgpu::BufferAddress;
-
-        let material_id_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Material ID Buffer"),
-            size: size.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        // Upload once
-        queue.write_buffer(&material_id_buffer, 0, bytemuck::cast_slice(&mat_ids));
-
-        let material_id_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Material ID BGL"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: NonZeroU64::new(32), // must match WGSL struct size
-                },
-                count: None,
-            }],
-        });
-        let material_id_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Material ID BG"),
-            layout: &material_id_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &material_id_buffer,
-                    offset: 0,
-                    size: NonZeroU64::new(std::mem::size_of::<MatId>() as u64),
-                }),
-            }],
-        });
-
-        (material_id_buffer, material_id_bgl, material_id_bg)
-    }
     pub fn create_tex(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         let texture_group_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("TextureGroup BGL"),

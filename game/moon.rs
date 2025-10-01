@@ -79,10 +79,14 @@ impl Game for MoonGame {
     fn update(&mut self, _world: &mut hecs::World, renderer: &mut ForwardRenderer) {
         if let Some(id) = self.mesh_id {
             let mesh_id = renderer.asset.get_mesh("temp/2.0/Fox/glTF/Fox.gltf#0");
+            let plane_id = renderer.asset.get_mesh("meshes/plane.glb#0");
             let action = &[
-                //RenderCommand { mesh_id: id },
                 RenderCommand { mesh_id: mesh_id },
+                RenderCommand { mesh_id: plane_id },
             ];
+
+            self.sun.position[1] += 0.1;
+            //self.cam.eye[1] += 0.1;
 
             renderer.render(&[self.sun], &self.cam, action);
         }
@@ -155,16 +159,17 @@ impl MoonGame {
 
         let sun = Light {
             kind: LightKind::Directional,
-            position: [0.0, 0.0, 0.0],
-            direction: [0.0, -1.0, 0.1],
-            color: [1.0, 1.0, 1.0],
-            range: f32::INFINITY,
+            position: [0.0, 10.0, 0.0],
+            direction: [0.0, -1.0, 0.0],
+            color: [10.0, 10.0, 10.0],
+            range: 500.0,
             inner_angle: 0.0,
             outer_angle: 0.0,
+            ..Default::default()
         };
 
         let cam = Camera {
-            eye: Vec3::new(0.0, 100.0, 100.0),
+            eye: Vec3::new(0.0, 1000.0, 1000.0),
             target: Vec3::new(0.0, 0.0, 0.0),
             up: Vec3::Y,
             fov_y_radians: std::f32::consts::FRAC_PI_4,
@@ -242,4 +247,3 @@ impl MoonGame {
         }
     }
 }
-

@@ -88,7 +88,7 @@ impl AssetManager {
         );
 
         let data_tex =
-            Self::create_data_texture(device.as_ref(), queue.as_ref(), &[255, 255, 255, 255], 1, 1);
+            Self::create_data_texture(device.as_ref(), queue.as_ref(), &[128, 128, 255, 255], 1, 1);
         let depth_tex = Self::create_depth_texture(device.as_ref(), 1, 1);
 
         let color_tex_default = textures.insert(GpuTexture {

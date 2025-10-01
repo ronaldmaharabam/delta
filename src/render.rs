@@ -5,6 +5,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use wgpu::StoreOp;
 use wgpu::util::DeviceExt;
+use wgpu::util::RenderEncoder;
 use winit::window::Window;
 
 use gpu::GpuContext;
@@ -165,8 +166,17 @@ impl ForwardRenderer {
         let (shadow_texture, shadow_view, shadow_sampler, shadow_layer_views) =
             Self::create_shadow_resources(&ctx.device, MAX_LIGHTS as u32, 4096);
 
+        let (shadow_pipeline, shadow_bgl, shadow_buffer, shadow_bg) =
+            Self::create_shadow_pipeline(&ctx.device, MAX_LIGHTS);
+
         let (camera_buffer, light_ssbo, light_params, scene_bgl, scene_bg) =
-            Self::create_scene_bindings(&ctx.device, MAX_LIGHTS, &shadow_view, &shadow_sampler);
+            Self::create_scene_bindings(
+                &ctx.device,
+                MAX_LIGHTS,
+                &shadow_view,
+                &shadow_sampler,
+                &shadow_buffer,
+            );
 
         let tex_bgl = Self::create_tex(&ctx.device);
 
@@ -197,8 +207,6 @@ impl ForwardRenderer {
             DEPTH_FORMAT,
         );
 
-        let (shadow_pipeline, shadow_bgl, shadow_buffer, shadow_bg) =
-            Self::create_shadow_pipeline(&ctx.device, MAX_LIGHTS);
         let vertex_indices: Vec<u32> = (0..MAX_LIGHTS as _).collect();
         let index_buffer = ctx
             .device
@@ -299,184 +307,6 @@ impl ForwardRenderer {
         })
     }
 
-    pub fn render(&mut self, lights: &[Light], cam: &Camera, action: &[RenderCommand]) {
-        self.camera = cam.clone();
-        self.update_camera_buffer();
-
-        let ctx = &self.context;
-        let device = &ctx.device;
-        let queue = &ctx.queue;
-
-        //let vp = cam.view_proj();
-        //let cu = CameraUniform {
-        //    view_proj: vp.to_cols_array_2d(),
-        //};
-        //queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cu));
-
-        let frame = match ctx.surface.get_current_texture() {
-            Ok(f) => f,
-            Err(err) => {
-                match err {
-                    wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
-                        ctx.surface.configure(&ctx.device, &ctx.config);
-                    }
-                    wgpu::SurfaceError::OutOfMemory => {
-                        eprintln!("wgpu: OutOfMemory on surface get_current_texture");
-                        std::process::exit(1);
-                    }
-                    wgpu::SurfaceError::Timeout => {
-                        eprintln!("wgpu: surface acquire timeout; skipping frame");
-                    }
-                    _ => {
-                        eprintln!("wgpu: surface acquire error; skipping frame");
-                    }
-                }
-                return;
-            }
-        };
-
-        let color_view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let depth_view = &self.depth_view;
-
-        // upload lights
-        {
-            let light_buf = &self.light_ssbo;
-            let params_buf = &self.light_params;
-
-            let count = lights.len().min(MAX_LIGHTS);
-            let mut tmp: Vec<LightUniform> = Vec::with_capacity(count);
-            for l in lights.iter().take(count) {
-                tmp.push(l.into());
-            }
-
-            if count > 0 {
-                queue.write_buffer(light_buf, 0, bytemuck::cast_slice(&tmp));
-            }
-
-            let params = LightParams {
-                count: count as u32,
-                _pad: [0; 3],
-            };
-            queue.write_buffer(params_buf, 0, bytemuck::bytes_of(&params));
-        }
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Forward Encoder"),
-        });
-
-        //{
-        //    let count = lights.len().min(MAX_LIGHTS);
-        //    for i in 0..count {
-        //        let stride: u64 = mem::size_of::<u32>() as u64;
-        //
-        //        let current_offset = i as u64 * stride;
-        //        let next_offset = (i as u64 + 1) * stride;
-        //
-        //        let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        //            label: Some("Shadow Pass"),
-        //            color_attachments: &[],
-        //            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-        //                view: &self.shadow_layer_views[i],
-        //                depth_ops: Some(wgpu::Operations {
-        //                    load: wgpu::LoadOp::Clear(1.0),
-        //                    store: StoreOp::Store,
-        //                }),
-        //                stencil_ops: None,
-        //            }),
-        //            timestamp_writes: None,
-        //            occlusion_query_set: None,
-        //        });
-        //
-        //        for cmd in action {
-        //            let mesh: &Mesh = self.asset.mesh(cmd.mesh_id).expect("mesh not found");
-        //            shadow_pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
-        //
-        //            shadow_pass
-        //                .set_vertex_buffer(1, self.index_buffer.slice(current_offset..next_offset));
-        //
-        //            if let (Some(index_buf), Some(index_fmt)) =
-        //                (mesh.index_buf.as_ref(), mesh.index_format)
-        //            {
-        //                shadow_pass.set_index_buffer(index_buf.slice(..), index_fmt);
-        //
-        //                for p in &mesh.primitives {
-        //                    let first = p.first_index;
-        //                    let count = p.index_count;
-        //                    shadow_pass.draw_indexed(first..first + count, p.base_vertex, 0..1);
-        //                }
-        //            }
-        //        }
-        //    }
-        //}
-
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Forward Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-
-            rpass.set_pipeline(&self.pipeline);
-            rpass.set_bind_group(0, &self.scene_bg, &[]);
-            rpass.set_bind_group(2, &self.mat_bg, &[]);
-
-            for cmd in action {
-                let mesh: &Mesh = self.asset.mesh(cmd.mesh_id).expect("mesh not found");
-
-                rpass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
-
-                if let (Some(index_buf), Some(index_fmt)) =
-                    (mesh.index_buf.as_ref(), mesh.index_format)
-                {
-                    rpass.set_index_buffer(index_buf.slice(..), index_fmt);
-
-                    for p in &mesh.primitives {
-                        let offset = p.material.0 as u64;
-                        let stride: u64 = mem::size_of::<u32>() as u64;
-
-                        let current_offset = offset as u64 * stride;
-                        let next_offset = (offset as u64 + 1) * stride;
-
-                        rpass.set_vertex_buffer(
-                            1,
-                            self.index_buffer.slice(current_offset..next_offset),
-                        );
-
-                        let tex_bg = self.create_texture_group_bind_group(device, p.material.0);
-                        rpass.set_bind_group(1, &tex_bg, &[]);
-
-                        let first = p.first_index;
-                        let count = p.index_count;
-                        rpass.draw_indexed(first..first + count, p.base_vertex, 0..1);
-                    }
-                }
-            }
-        }
-
-        queue.submit(Some(encoder.finish()));
-        frame.present();
-    }
-
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -526,6 +356,7 @@ impl ForwardRenderer {
         max_lights: usize,
         shadow_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
+        shadow_buffer: &wgpu::Buffer,
     ) -> (
         wgpu::Buffer, // Camera UBO
         wgpu::Buffer, // Lights SSBO
@@ -620,6 +451,18 @@ impl ForwardRenderer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                mem::size_of::<ShadowMatrix>() as _
+                            ),
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -646,6 +489,10 @@ impl ForwardRenderer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: shadow_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -772,10 +619,7 @@ impl ForwardRenderer {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: None,
-            primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Front),
-                ..Default::default()
-            },
+            primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: true,
@@ -1041,4 +885,201 @@ impl ForwardRenderer {
             ],
         })
     }
+
+    pub fn render(&mut self, lights: &[Light], cam: &Camera, action: &[RenderCommand]) {
+        self.camera = cam.clone();
+        self.update_camera_buffer();
+
+        let ctx = &self.context;
+        let device = &ctx.device;
+        let queue = &ctx.queue;
+
+        //let vp = cam.view_proj();
+        //let cu = CameraUniform {
+        //    view_proj: vp.to_cols_array_2d(),
+        //};
+        //queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cu));
+
+        let frame = match ctx.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(err) => {
+                match err {
+                    wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                        ctx.surface.configure(&ctx.device, &ctx.config);
+                    }
+                    wgpu::SurfaceError::OutOfMemory => {
+                        eprintln!("wgpu: OutOfMemory on surface get_current_texture");
+                        std::process::exit(1);
+                    }
+                    wgpu::SurfaceError::Timeout => {
+                        eprintln!("wgpu: surface acquire timeout; skipping frame");
+                    }
+                    _ => {
+                        eprintln!("wgpu: surface acquire error; skipping frame");
+                    }
+                }
+                return;
+            }
+        };
+
+        let color_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let depth_view = &self.depth_view;
+
+        // upload lights
+        {
+            let light_buf = &self.light_ssbo;
+            let params_buf = &self.light_params;
+
+            let count = lights.len().min(MAX_LIGHTS);
+            let mut tmp: Vec<LightUniform> = Vec::with_capacity(count);
+            let mut shadow_matrices: Vec<ShadowMatrix> = Vec::with_capacity(count);
+            for (i, l) in lights.iter().take(count).enumerate() {
+                let mut uniform: LightUniform = l.into();
+
+                // Use the light's actual index for its matrix and texture layer
+                uniform.shadow_indices = [i as u32, 1 as u32];
+
+                tmp.push(uniform);
+
+                shadow_matrices.push(ShadowMatrix {
+                    view_proj: l.calc_view_proj(),
+                });
+            }
+            if count > 0 {
+                queue.write_buffer(light_buf, 0, bytemuck::cast_slice(&tmp));
+
+                queue.write_buffer(
+                    &self.shadow_buffer,
+                    0,
+                    bytemuck::cast_slice(&shadow_matrices),
+                );
+            }
+
+            let params = LightParams {
+                count: count as u32,
+                _pad: [0; 3],
+            };
+            queue.write_buffer(params_buf, 0, bytemuck::bytes_of(&params));
+        }
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Forward Encoder"),
+        });
+
+        {
+            let count = lights.len().min(MAX_LIGHTS);
+            for i in 0..count {
+                let stride: u64 = mem::size_of::<u32>() as u64;
+
+                let current_offset = i as u64 * stride;
+                let next_offset = (i as u64 + 1) * stride;
+
+                let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Shadow Pass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.shadow_layer_views[i],
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+
+                shadow_pass.set_pipeline(&self.shadow_pipeline);
+                shadow_pass.set_bind_group(0, &self.shadow_bg, &[]);
+
+                for cmd in action {
+                    let mesh: &Mesh = self.asset.mesh(cmd.mesh_id).expect("mesh not found");
+                    shadow_pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
+
+                    shadow_pass
+                        .set_vertex_buffer(1, self.index_buffer.slice(current_offset..next_offset));
+
+                    if let (Some(index_buf), Some(index_fmt)) =
+                        (mesh.index_buf.as_ref(), mesh.index_format)
+                    {
+                        shadow_pass.set_index_buffer(index_buf.slice(..), index_fmt);
+
+                        for p in &mesh.primitives {
+                            let first = p.first_index;
+                            let count = p.index_count;
+                            shadow_pass.draw_indexed(first..first + count, p.base_vertex, 0..1);
+                        }
+                    }
+                }
+            }
+        }
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Forward Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            rpass.set_pipeline(&self.pipeline);
+            rpass.set_bind_group(0, &self.scene_bg, &[]);
+            rpass.set_bind_group(2, &self.mat_bg, &[]);
+
+            for cmd in action {
+                let mesh: &Mesh = self.asset.mesh(cmd.mesh_id).expect("mesh not found");
+
+                rpass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
+
+                if let (Some(index_buf), Some(index_fmt)) =
+                    (mesh.index_buf.as_ref(), mesh.index_format)
+                {
+                    rpass.set_index_buffer(index_buf.slice(..), index_fmt);
+
+                    for p in &mesh.primitives {
+                        let offset = p.material.0 as u64;
+                        let stride: u64 = mem::size_of::<u32>() as u64;
+
+                        let current_offset = offset as u64 * stride;
+                        let next_offset = (offset as u64 + 1) * stride;
+
+                        rpass.set_vertex_buffer(
+                            1,
+                            self.index_buffer.slice(current_offset..next_offset),
+                        );
+
+                        let tex_bg = self.create_texture_group_bind_group(device, p.material.0);
+                        rpass.set_bind_group(1, &tex_bg, &[]);
+
+                        let first = p.first_index;
+                        let count = p.index_count;
+                        rpass.draw_indexed(first..first + count, p.base_vertex, 0..1);
+                    }
+                }
+            }
+        }
+
+        queue.submit(Some(encoder.finish()));
+        frame.present();
+    }
 }
+

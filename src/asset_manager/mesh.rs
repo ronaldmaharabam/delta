@@ -95,6 +95,11 @@ impl AssetManager {
 
         let primitives: Vec<Primitive> = self.importer.load_mesh(path, selector);
         let id = self.set_mesh(&primitives, name);
+        println!(
+            "{} {}",
+            primitives[0].vertex.len(),
+            primitives[0].index.len()
+        );
         for (idx, prim) in primitives.iter().enumerate() {
             let material = if let Some(mat) = prim.material {
                 self.get_material(&format!("{}#{}", path, mat))

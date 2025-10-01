@@ -47,12 +47,12 @@ impl Default for MaterialUniform {
     fn default() -> Self {
         Self {
             base_color_factor: [0.0, 1.0, 0.5, 1.0],
-            emissive_factor: [0.0, 5.0, 2.5],
+            emissive_factor: [0.0, 0.0, 0.0],
             emissive_padding: 0.0,
-            metallic_factor: -1.0,
-            roughness_factor: -1.0,
-            alpha_cutoff: -1.0,
-            double_sided: 12345,
+            metallic_factor: 1.0,
+            roughness_factor: 1.0,
+            alpha_cutoff: 0.5,
+            double_sided: 1,
         }
     }
 }
